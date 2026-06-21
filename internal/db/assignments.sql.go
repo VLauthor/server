@@ -43,6 +43,7 @@ SELECT id, subscription_id, user_id, assigned_at, revoked_at, seat_count
 FROM subscription_user_assignments
 WHERE id = $1
   AND subscription_id = $2
+  AND revoked_at IS NULL
 `
 
 type GetAssignmentByIDParams struct {

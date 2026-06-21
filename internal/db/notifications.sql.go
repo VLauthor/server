@@ -30,6 +30,45 @@ func (q *Queries) CountNotifications(ctx context.Context, arg CountNotifications
 	return column_1, err
 }
 
+const createNotification = `-- name: CreateNotification :one
+INSERT INTO notifications (organization_id, user_id, kind, title, body, payload)
+SELECT
+    $1::uuid,
+    u.id,
+    $2::text,
+    $3::text,
+    $4::text,
+    $5::jsonb
+FROM users u
+WHERE u.id = $6::uuid
+  AND u.organization_id = $1::uuid
+  AND u.deleted_at IS NULL
+RETURNING id
+`
+
+type CreateNotificationParams struct {
+	OrganizationID pgtype.UUID `json:"organization_id"`
+	Kind           string      `json:"kind"`
+	Title          string      `json:"title"`
+	Body           string      `json:"body"`
+	Payload        []byte      `json:"payload"`
+	UserID         pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) CreateNotification(ctx context.Context, arg CreateNotificationParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, createNotification,
+		arg.OrganizationID,
+		arg.Kind,
+		arg.Title,
+		arg.Body,
+		arg.Payload,
+		arg.UserID,
+	)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const getNotificationSettings = `-- name: GetNotificationSettings :one
 SELECT user_id, reminder_days, email_enabled
 FROM user_notification_settings

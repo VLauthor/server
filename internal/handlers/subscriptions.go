@@ -1,7 +1,9 @@
 package handlers
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -109,15 +111,15 @@ func (h *Handlers) ListSubscriptions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type item struct {
-		ID             string  `json:"id"`
-		Name           string  `json:"name"`
-		Category       string  `json:"category"`
-		Status         string  `json:"status"`
-		Department     string  `json:"department"`
-		Cost           float64 `json:"cost"`
-		Currency       string  `json:"currency"`
-		BillingCycle   string  `json:"billingCycle"`
-		NextPaymentOn  string  `json:"nextPaymentOn"`
+		ID            string  `json:"id"`
+		Name          string  `json:"name"`
+		Category      string  `json:"category"`
+		Status        string  `json:"status"`
+		Department    string  `json:"department"`
+		Cost          float64 `json:"cost"`
+		Currency      string  `json:"currency"`
+		BillingCycle  string  `json:"billingCycle"`
+		NextPaymentOn string  `json:"nextPaymentOn"`
 	}
 	out := make([]item, 0, len(rows))
 	for _, row := range rows {
@@ -259,15 +261,15 @@ func derefStrPtr(s *string) string {
 }
 
 type createSubBody struct {
-	Name                string    `json:"name"`
-	CategoryID          uuid.UUID `json:"categoryId"`
+	Name                string     `json:"name"`
+	CategoryID          uuid.UUID  `json:"categoryId"`
 	OwnerDepartmentID   *uuid.UUID `json:"ownerDepartmentId"`
-	Status              string    `json:"status"`
-	BillingCycle        string    `json:"billingCycle"`
-	CostAmount          float64   `json:"costAmount"`
-	CostCurrency        string    `json:"costCurrency"`
-	NextPaymentOn       string    `json:"nextPaymentOn"`
-	RenewalReminderDays []int32   `json:"renewalReminderDays"`
+	Status              string     `json:"status"`
+	BillingCycle        string     `json:"billingCycle"`
+	CostAmount          float64    `json:"costAmount"`
+	CostCurrency        string     `json:"costCurrency"`
+	NextPaymentOn       string     `json:"nextPaymentOn"`
+	RenewalReminderDays []int32    `json:"renewalReminderDays"`
 }
 
 func (h *Handlers) CreateSubscription(w http.ResponseWriter, r *http.Request) {
@@ -490,8 +492,21 @@ func (h *Handlers) DeleteSubscription(w http.ResponseWriter, r *http.Request) {
 }
 
 type assignBody struct {
-	UserID    uuid.UUID `json:"userId"`
-	SeatCount int32     `json:"seatCount"`
+	UserID       uuid.UUID `json:"userId"`
+	SeatCount    int32     `json:"seatCount"`
+	DurationDays int32     `json:"durationDays"`
+}
+
+func normalizeSubscriptionDurationDays(days int32) (int32, bool) {
+	if days == 0 {
+		return 30, true
+	}
+	switch days {
+	case 30, 60, 90, 180, 365:
+		return days, true
+	default:
+		return 0, false
+	}
 }
 
 func (h *Handlers) CreateAssignment(w http.ResponseWriter, r *http.Request) {
@@ -520,21 +535,73 @@ func (h *Handlers) CreateAssignment(w http.ResponseWriter, r *http.Request) {
 	if body.SeatCount < 1 {
 		body.SeatCount = 1
 	}
+	durationDays, ok := normalizeSubscriptionDurationDays(body.DurationDays)
+	if !ok {
+		httperr.Write(w, http.StatusBadRequest, reqID, httperr.Validation("durationDays должен быть одним из: 30, 60, 90, 180, 365"))
+		return
+	}
 	ctx := r.Context()
-	if _, err := h.q.GetSubscriptionByID(ctx, db.GetSubscriptionByIDParams{
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		httperr.Write(w, http.StatusInternalServerError, reqID, httperr.Internal())
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	txq := h.q.WithTx(tx)
+	sub, err := txq.GetSubscriptionByID(ctx, db.GetSubscriptionByIDParams{
 		ID:             conv.PgUUID(sid),
 		OrganizationID: conv.PgUUID(orgID),
-	}); err != nil {
+	})
+	if err != nil {
 		httperr.Write(w, http.StatusNotFound, reqID, httperr.NotFoundMsg(""))
 		return
 	}
-	as, err := h.q.CreateAssignment(ctx, db.CreateAssignmentParams{
+	if _, err := txq.GetEmployeeByID(ctx, db.GetEmployeeByIDParams{
+		ID:             conv.PgUUID(body.UserID),
+		OrganizationID: conv.PgUUID(orgID),
+	}); err != nil {
+		httperr.Write(w, http.StatusNotFound, reqID, httperr.NotFoundMsg("Пользователь не найден"))
+		return
+	}
+	as, err := txq.CreateAssignment(ctx, db.CreateAssignmentParams{
 		SubscriptionID: conv.PgUUID(sid),
 		UserID:         conv.PgUUID(body.UserID),
 		SeatCount:      body.SeatCount,
 	})
 	if err != nil {
 		httperr.Write(w, http.StatusConflict, reqID, httperr.ConflictMsg("Назначение уже существует или ошибка БД"))
+		return
+	}
+	if _, err := txq.UpdateSubscriptionNextPaymentByDuration(ctx, db.UpdateSubscriptionNextPaymentByDurationParams{
+		ID:             conv.PgUUID(sid),
+		OrganizationID: conv.PgUUID(orgID),
+		DurationDays:   durationDays,
+	}); err != nil {
+		httperr.Write(w, http.StatusInternalServerError, reqID, httperr.Internal())
+		return
+	}
+	if _, err := txq.RefreshSubscriptionStatus(ctx, sub.ID); err != nil {
+		httperr.Write(w, http.StatusInternalServerError, reqID, httperr.Internal())
+		return
+	}
+	payload, _ := json.Marshal(map[string]string{
+		"event":          "assignment.create",
+		"assignmentId":   conv.UUIDString(as.ID),
+		"subscriptionId": sid.String(),
+	})
+	if _, err := txq.CreateNotification(ctx, db.CreateNotificationParams{
+		OrganizationID: conv.PgUUID(orgID),
+		Kind:           "subscription_assigned",
+		Title:          fmt.Sprintf("Вам назначена подписка «%s».", sub.Name),
+		Body:           fmt.Sprintf("Вам назначена подписка «%s».", sub.Name),
+		Payload:        payload,
+		UserID:         conv.PgUUID(body.UserID),
+	}); err != nil {
+		httperr.Write(w, http.StatusInternalServerError, reqID, httperr.Internal())
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		httperr.Write(w, http.StatusInternalServerError, reqID, httperr.Internal())
 		return
 	}
 	_ = h.q.InsertAuditLog(ctx, db.InsertAuditLogParams{
@@ -548,10 +615,10 @@ func (h *Handlers) CreateAssignment(w http.ResponseWriter, r *http.Request) {
 		UserAgent:      strPtr(r.UserAgent()),
 	})
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"id":               conv.UUIDString(as.ID),
-		"subscriptionId":   sid.String(),
-		"userId":           body.UserID.String(),
-		"assignedAt":       as.AssignedAt.Time.UTC().Format(time.RFC3339),
+		"id":             conv.UUIDString(as.ID),
+		"subscriptionId": sid.String(),
+		"userId":         body.UserID.String(),
+		"assignedAt":     as.AssignedAt.Time.UTC().Format(time.RFC3339),
 	})
 }
 
@@ -579,24 +646,53 @@ func (h *Handlers) RevokeAssignment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if _, err := h.q.GetSubscriptionByID(ctx, db.GetSubscriptionByIDParams{
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		httperr.Write(w, http.StatusInternalServerError, reqID, httperr.Internal())
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	txq := h.q.WithTx(tx)
+	sub, err := txq.GetSubscriptionByID(ctx, db.GetSubscriptionByIDParams{
 		ID:             conv.PgUUID(sid),
 		OrganizationID: conv.PgUUID(orgID),
-	}); err != nil {
+	})
+	if err != nil {
 		httperr.Write(w, http.StatusNotFound, reqID, httperr.NotFoundMsg(""))
 		return
 	}
-	if _, err := h.q.GetAssignmentByID(ctx, db.GetAssignmentByIDParams{
+	as, err := txq.GetAssignmentByID(ctx, db.GetAssignmentByIDParams{
 		ID:             conv.PgUUID(aid),
 		SubscriptionID: conv.PgUUID(sid),
-	}); err != nil {
+	})
+	if err != nil {
 		httperr.Write(w, http.StatusNotFound, reqID, httperr.NotFoundMsg(""))
 		return
 	}
-	if err := h.q.RevokeAssignment(ctx, db.RevokeAssignmentParams{
+	if err := txq.RevokeAssignment(ctx, db.RevokeAssignmentParams{
 		ID:             conv.PgUUID(aid),
 		SubscriptionID: conv.PgUUID(sid),
 	}); err != nil {
+		httperr.Write(w, http.StatusInternalServerError, reqID, httperr.Internal())
+		return
+	}
+	payload, _ := json.Marshal(map[string]string{
+		"event":          "assignment.revoke",
+		"assignmentId":   aid.String(),
+		"subscriptionId": sid.String(),
+	})
+	if _, err := txq.CreateNotification(ctx, db.CreateNotificationParams{
+		OrganizationID: conv.PgUUID(orgID),
+		Kind:           "subscription_revoked",
+		Title:          fmt.Sprintf("С вас снята подписка «%s».", sub.Name),
+		Body:           fmt.Sprintf("С вас снята подписка «%s».", sub.Name),
+		Payload:        payload,
+		UserID:         as.UserID,
+	}); err != nil {
+		httperr.Write(w, http.StatusInternalServerError, reqID, httperr.Internal())
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
 		httperr.Write(w, http.StatusInternalServerError, reqID, httperr.Internal())
 		return
 	}

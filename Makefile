@@ -32,7 +32,7 @@ seed:
 	done
 
 docker-up:
-	docker compose -f deploy/docker-compose.yml up -d --build
+	docker-compose up -d --build
 
 docker-down:
 	docker compose -f deploy/docker-compose.yml down

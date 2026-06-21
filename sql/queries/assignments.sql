@@ -14,7 +14,8 @@ WHERE id = $1
 SELECT *
 FROM subscription_user_assignments
 WHERE id = $1
-  AND subscription_id = $2;
+  AND subscription_id = $2
+  AND revoked_at IS NULL;
 
 -- name: ListUserActiveAssignments :many
 SELECT

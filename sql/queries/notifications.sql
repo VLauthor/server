@@ -19,6 +19,21 @@ WHERE id = $1
   AND user_id = $2
 RETURNING id, read_at;
 
+-- name: CreateNotification :one
+INSERT INTO notifications (organization_id, user_id, kind, title, body, payload)
+SELECT
+    sqlc.arg(organization_id)::uuid,
+    u.id,
+    sqlc.arg(kind)::text,
+    sqlc.arg(title)::text,
+    sqlc.arg(body)::text,
+    sqlc.arg(payload)::jsonb
+FROM users u
+WHERE u.id = sqlc.arg(user_id)::uuid
+  AND u.organization_id = sqlc.arg(organization_id)::uuid
+  AND u.deleted_at IS NULL
+RETURNING id;
+
 -- name: GetNotificationSettings :one
 SELECT *
 FROM user_notification_settings

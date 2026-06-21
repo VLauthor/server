@@ -136,6 +136,16 @@ WHERE id = $1
   AND deleted_at IS NULL
 RETURNING *;
 
+-- name: UpdateSubscriptionNextPaymentByDuration :one
+UPDATE subscriptions
+SET
+    next_payment_on = CURRENT_DATE + $3::integer,
+    updated_at = now()
+WHERE id = $1
+  AND organization_id = $2
+  AND deleted_at IS NULL
+RETURNING *;
+
 -- name: SoftDeleteSubscription :exec
 UPDATE subscriptions
 SET deleted_at = now(), updated_at = now()

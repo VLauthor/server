@@ -583,3 +583,44 @@ func (q *Queries) UpdateSubscription(ctx context.Context, arg UpdateSubscription
 	)
 	return i, err
 }
+
+const updateSubscriptionNextPaymentByDuration = `-- name: UpdateSubscriptionNextPaymentByDuration :one
+UPDATE subscriptions
+SET
+    next_payment_on = CURRENT_DATE + $3::integer,
+    updated_at = now()
+WHERE id = $1
+  AND organization_id = $2
+  AND deleted_at IS NULL
+RETURNING id, organization_id, category_id, name, vendor, status, billing_cycle, cost_amount, cost_currency, next_payment_on, renewal_reminder_days, owner_department_id, metadata, deleted_at, created_at, updated_at
+`
+
+type UpdateSubscriptionNextPaymentByDurationParams struct {
+	ID             pgtype.UUID `json:"id"`
+	OrganizationID pgtype.UUID `json:"organization_id"`
+	DurationDays   int32       `json:"duration_days"`
+}
+
+func (q *Queries) UpdateSubscriptionNextPaymentByDuration(ctx context.Context, arg UpdateSubscriptionNextPaymentByDurationParams) (Subscription, error) {
+	row := q.db.QueryRow(ctx, updateSubscriptionNextPaymentByDuration, arg.ID, arg.OrganizationID, arg.DurationDays)
+	var i Subscription
+	err := row.Scan(
+		&i.ID,
+		&i.OrganizationID,
+		&i.CategoryID,
+		&i.Name,
+		&i.Vendor,
+		&i.Status,
+		&i.BillingCycle,
+		&i.CostAmount,
+		&i.CostCurrency,
+		&i.NextPaymentOn,
+		&i.RenewalReminderDays,
+		&i.OwnerDepartmentID,
+		&i.Metadata,
+		&i.DeletedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
